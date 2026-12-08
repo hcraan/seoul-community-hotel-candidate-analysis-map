@@ -128,10 +128,17 @@
     .panel.collapsed .body { display: none; }
     .toggle-btn { display: inline-block; float: right; border: none; background: none; font-size: 13px; color: #1a5fb4; cursor: pointer; padding: 0; }
   }
+  /* 이미지로 저장 버튼 (2026-12-08) */
+  #saveImg { position: absolute; z-index: 1000; top: 12px; right: 12px; padding: 7px 13px; font: 700 13px "Noto Sans KR", sans-serif; color: #333;
+    background: #fff; border: 1px solid #bbb; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.25); cursor: pointer; }
+  #saveImg:hover { background: #f3f3f3; }
+  #saveImg:disabled { cursor: wait; color: #888; }
+  @media (max-width: 600px) { #saveImg { top: auto; bottom: 26px; } }
 </style>
 </head>
 <body>
 <div id="map"></div>
+<button id="saveImg" type="button" title="지금 보이는 지도를 300dpi PNG 이미지로 저장해요 (왼쪽 메뉴 제외)">📷 이미지로 저장</button>
 <div class="panel" id="panel">
   <button class="toggle-btn" id="toggleBtn">접기</button>
   <div class="body">
@@ -261,10 +268,10 @@ const map = L.map("map", { preferCanvas: false, closePopupOnClick: false, maxZoo
 // 배경지도 두 가지: 일반 지도(OpenStreetMap) / 위성사진(Esri World Imagery)
 const BASEMAPS = {
   osm: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19, className: "basetiles",
+    maxZoom: 19, className: "basetiles", crossOrigin: true,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · 행정동 경계: vuski/admdongkor' }),
   sat: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
-    maxZoom: 19, maxNativeZoom: 19, className: "basetiles",
+    maxZoom: 19, maxNativeZoom: 19, className: "basetiles", crossOrigin: true,
     attribution: '위성사진 &copy; Esri, Maxar, Earthstar Geographics · 행정동 경계: vuski/admdongkor' }),
 };
 
@@ -300,13 +307,13 @@ const TOP_STYLE = { version: 8, sources: OMT_SRC, layers: [
   { id: 'bld-edge', type: 'line', source: 'omt', 'source-layer': 'building', minzoom: 14.5, paint: { 'line-color': '#b9b3a6', 'line-width': 0.6, 'line-opacity': 0.8 } },
   ...ROAD_LAYERS.map(l => ({ ...l, paint: { ...l.paint, 'line-opacity': 0.85 } })),
 ] };
-BASEMAPS.vec = L.maplibreGL({ style: VEC_STYLE, interactive: false });
+BASEMAPS.vec = L.maplibreGL({ style: VEC_STYLE, interactive: false, preserveDrawingBuffer: true });
 let basemap = BASEMAPS.vec.addTo(map);
 
 // 층 순서(아래→위): 업소 수 색칠(380) < 경계선(390) < 밀집지역 원(400) < 동·원 강조선(410) < 동 이름(420) < 숙소 점(450) < 점 강조(460)
 [["veilSat", 360], ["veil", 365], ["popc", 379], ["choro", 380], ["vchoro", 382], ["roadsTop", 383], ["urzone", 383], ["stzone", 384], ["zone", 386], ["dong", 390], ["labels", 420], ["vac", 440], ["pts", 450], ["clus", 470], ["vclus", 475], ["hlArea", 480], ["spider", 485], ["hlPt", 490]].forEach(([n, z]) => { map.createPane(n).style.zIndex = z; });
 ["veilSat", "veil", "roadsTop", "labels", "hlArea", "hlPt"].forEach(n => map.getPane(n).style.pointerEvents = "none");
-const roadsTop = L.maplibreGL({ style: TOP_STYLE, pane: "roadsTop", interactive: false }).addTo(map);
+const roadsTop = L.maplibreGL({ style: TOP_STYLE, pane: "roadsTop", interactive: false, preserveDrawingBuffer: true }).addTo(map);
 map.getPane("pts").classList.add("leaflet-pts-pane");
 ["vac", "spider"].forEach(n => map.getPane(n).classList.add("leaflet-pts-pane"));
 const svgChoro = L.svg({ pane: "choro" }), svgDong = L.svg({ pane: "dong" }), svgClus = L.svg({ pane: "clus" });
@@ -1367,6 +1374,162 @@ document.querySelectorAll(".sec-head").forEach(h => {
   cb.addEventListener("change", () => setFold(!cb.checked));
   cb.checked = false; cb.dispatchEvent(new Event("change"));
 });
+</script>
+<script>
+// ================= 이미지로 저장 (2026-12-08) =================
+// 지금 보이는 지도를 그대로 PNG로 저장. 왼쪽 메뉴·버튼·확대 단추·출처 표시·정보창은 빼고,
+// 메뉴 뒤에 가려진 지도까지 화면 전체를 담음. 300dpi(화면보다 300/96 ≈ 3.1배 촘촘하게) 고정.
+(() => {
+  const DPI = 300, S = DPI / 96;
+  const btn = document.getElementById("saveImg");
+  const mapEl = map.getContainer();
+  let busy = false;
+
+  // Leaflet 캔버스 층(업소·빈집 점 등)이 원하는 배율로 그려지도록: canvasScale이 0이면 원래대로
+  let canvasScale = 0;
+  L.Canvas.include({
+    _update() {
+      if (this._map._animatingZoom && this._bounds) return;
+      L.Renderer.prototype._update.call(this);
+      const b = this._bounds, c = this._container, size = b.getSize();
+      const m = canvasScale || (L.Browser.retina ? 2 : 1);
+      L.DomUtil.setPosition(c, b.min);
+      c.width = m * size.x; c.height = m * size.y;
+      c.style.width = size.x + "px"; c.style.height = size.y + "px";
+      this._ctx.setTransform(m, 0, 0, m, 0, 0);
+      this._ctx.translate(-b.min.x, -b.min.y);
+      this.fire("update");
+    }
+  });
+  const canvasRenderers = () => Object.values(map._layers).filter(l => l instanceof L.Canvas);
+  const glMaps = () => [BASEMAPS.vec, roadsTop].filter(l => map.hasLayer(l) && l.getMaplibreMap && l.getMaplibreMap()).map(l => l.getMaplibreMap());
+  const frame = () => new Promise(r => requestAnimationFrame(() => r()));
+  const timeout = ms => new Promise(r => setTimeout(r, ms));
+  const glIdle = m => Promise.race([new Promise(r => m.once("idle", () => r())), timeout(15000)]);
+  const tilesLoaded = l => (l.isLoading && l.isLoading()) ? Promise.race([new Promise(r => l.once("load", () => r())), timeout(15000)]) : Promise.resolve();
+
+  // ---- 지도 화면을 캔버스 하나에 차례로 그리기 ----
+  const SKIP = /leaflet-(tooltip|popup|shadow)-pane|leaflet-control|maplibregl-control-container/;
+  const zOf = el => { const z = parseInt(getComputedStyle(el).zIndex, 10); return isNaN(z) ? 0 : z; };
+  const loadImg = src => new Promise((ok, no) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => no(new Error("그림을 불러오지 못했어요")); im.src = src; });
+  function shadowsOf(ts) {   // "rgb(255, 255, 255) 0px 0px 2px, ..." → [{c, x, y, b}]
+    if (!ts || ts === "none") return [];
+    return ts.split(/,(?![^(]*\))/).map(t => {
+      const c = (t.match(/rgba?\([^)]*\)|#[0-9a-f]+/i) || ["#fff"])[0];
+      const n = (t.replace(c, "").match(/-?[\d.]+px/g) || []).map(parseFloat);
+      return { c, x: n[0] || 0, y: n[1] || 0, b: n[2] || 0 };
+    });
+  }
+  async function drawNode(ctx, el, box, alpha, blend) {
+    const cs = getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden") return;
+    const cls = el.getAttribute("class") || "";
+    if (SKIP.test(cls)) return;
+    alpha *= parseFloat(cs.opacity);
+    if (!(alpha > 0)) return;
+    if (cs.mixBlendMode && cs.mixBlendMode !== "normal") blend = cs.mixBlendMode;
+    const tag = el.tagName.toLowerCase();
+    const r = el.getBoundingClientRect(), x = r.left - box.left, y = r.top - box.top;
+    const visible = r.width > 0 && r.height > 0 && x < box.width && y < box.height && x + r.width > 0 && y + r.height > 0;
+    const put = img => { ctx.save(); ctx.globalAlpha = alpha; ctx.globalCompositeOperation = blend; ctx.drawImage(img, x, y, r.width, r.height); ctx.restore(); };
+    if (tag === "canvas") { if (visible && el.width && el.height) put(el); return; }
+    if (tag === "img") { if (visible && el.complete && el.naturalWidth) put(el); return; }
+    if (tag === "svg") {
+      if (!visible) return;
+      const c = el.cloneNode(true);
+      c.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      if (!c.getAttribute("viewBox")) c.setAttribute("viewBox", `0 0 ${r.width} ${r.height}`);
+      c.setAttribute("width", r.width * S); c.setAttribute("height", r.height * S);
+      c.style.removeProperty("transform"); c.style.removeProperty("width"); c.style.removeProperty("height");
+      put(await loadImg("data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(c))));
+      return;
+    }
+    if (tag === "span" && el.parentElement && el.parentElement.classList.contains("dong-label")) {   // 행정동 이름 글자
+      if (!visible) return;
+      const fs = parseFloat(cs.fontSize), lh = fs * (parseFloat(cs.lineHeight) / fs || 1.05);
+      const lines = el.textContent.split("\n"), cx = x + r.width / 2, top = y + (r.height - lh * lines.length) / 2;
+      ctx.save();
+      ctx.globalAlpha = alpha; ctx.globalCompositeOperation = blend;
+      ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      const OFF = 20000;   // 그림자만 그리려고 글자는 화면 밖에, 그림자만 제자리에
+      shadowsOf(cs.textShadow).forEach(sh => {
+        ctx.shadowColor = sh.c; ctx.shadowBlur = sh.b * S; ctx.shadowOffsetX = (sh.x + OFF) * S; ctx.shadowOffsetY = sh.y * S;
+        lines.forEach((t, i) => ctx.fillText(t, cx - OFF, top + lh * (i + 0.5)));
+      });
+      ctx.shadowColor = "transparent"; ctx.fillStyle = cs.color;
+      lines.forEach((t, i) => ctx.fillText(t, cx, top + lh * (i + 0.5)));
+      ctx.restore();
+      return;
+    }
+    const kids = [...el.children].map((k, i) => [k, i]).sort((a, b) => (zOf(a[0]) - zOf(b[0])) || (a[1] - b[1]));
+    for (const [k] of kids) await drawNode(ctx, k, box, alpha, blend);
+  }
+
+  // ---- PNG에 300dpi 표시 넣기 (pHYs 정보) ----
+  const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc32 = u8 => { let c = 0xffffffff; for (const b of u8) c = CRC[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  async function withDpi(blob) {
+    const src = new Uint8Array(await blob.arrayBuffer()), dv = new DataView(src.buffer);
+    const parts = [src.subarray(0, 8)];
+    let p = 8;
+    while (p < src.length) {   // 이미 있는 pHYs는 빼고, IHDR 바로 뒤에 새로 넣음
+      const len = dv.getUint32(p), type = String.fromCharCode(...src.subarray(p + 4, p + 8)), end = p + 12 + len;
+      if (type !== "pHYs") parts.push(src.subarray(p, end));
+      if (type === "IHDR") {
+        const ppm = Math.round(DPI / 0.0254), ch = new Uint8Array(21), cv = new DataView(ch.buffer);
+        cv.setUint32(0, 9); ch.set([0x70, 0x48, 0x59, 0x73], 4); cv.setUint32(8, ppm); cv.setUint32(12, ppm); ch[16] = 1;
+        cv.setUint32(17, crc32(ch.subarray(4, 17)));
+        parts.push(ch);
+      }
+      p = end;
+    }
+    return new Blob(parts, { type: "image/png" });
+  }
+
+  async function saveImage() {
+    if (busy) return;
+    busy = true; btn.disabled = true; btn.textContent = "⏳ 저장 중…";
+    const gls = glMaps(), oldPR = gls.map(m => m.getPixelRatio());
+    const restore = () => {
+      canvasScale = 0; canvasRenderers().forEach(r => r._update());
+      gls.forEach((m, i) => m.setPixelRatio(oldPR[i]));
+    };
+    try {
+      map.closePopup();
+      if (typeof setHover === "function") setHover(null);
+      await frame();
+      // 고해상도로 다시 그리기
+      canvasScale = S; canvasRenderers().forEach(r => r._update());
+      gls.forEach(m => m.setPixelRatio(S));
+      await Promise.all([...gls.map(glIdle), ...Object.values(BASEMAPS).filter(l => map.hasLayer(l) && l.isLoading).map(tilesLoaded)]);
+      await frame(); await frame();
+      // 한 장으로 합치기
+      const box = mapEl.getBoundingClientRect();
+      const out = document.createElement("canvas");
+      out.width = Math.round(box.width * S); out.height = Math.round(box.height * S);
+      const ctx = out.getContext("2d");
+      ctx.scale(S, S);
+      ctx.fillStyle = getComputedStyle(mapEl).backgroundColor; ctx.fillRect(0, 0, box.width, box.height);
+      await drawNode(ctx, map.getPane("mapPane"), box, 1, "source-over");
+      restore();
+      const blob = await new Promise((ok, no) => out.toBlob(b => b ? ok(b) : no(new Error("이미지가 너무 커요")), "image/png"));
+      const d = new Date(), pad = n => String(n).padStart(2, "0");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(await withDpi(blob));
+      a.download = `서울형마을호텔_지도_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}.png`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (e) {
+      console.error(e);
+      alert("이미지를 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.\n(" + e.message + ")");
+    } finally {
+      if (canvasScale) restore();
+      busy = false; btn.disabled = false; btn.textContent = "📷 이미지로 저장";
+    }
+  }
+  btn.addEventListener("click", saveImage);
+})();
 </script>
 </body>
 </html>
